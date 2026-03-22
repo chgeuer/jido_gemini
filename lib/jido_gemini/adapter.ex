@@ -40,6 +40,7 @@ defmodule Jido.Gemini.Adapter do
       tool_calls?: true,
       tool_results?: true,
       thinking?: false,
+      usage?: true,
       cancellation?: false
     }
   end

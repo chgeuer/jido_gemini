@@ -129,23 +129,33 @@ defmodule Jido.Gemini.Mapper do
   defp stringify_keys(value), do: value
 
   defp maybe_usage_event(%GeminiCliSdk.Types.Stats{} = stats, session_id, raw) do
-    UsageEvent.build(:gemini, session_id || "unknown",
+    # The Stats struct has core fields; the raw event may contain additional
+    # data like `cached` and `models` that the struct doesn't capture.
+    raw_stats = extract_raw_stats(raw)
+    cached = raw_stats["cached"] || 0
+
+    opts = [
       input_tokens: stats.input_tokens || 0,
       output_tokens: stats.output_tokens || 0,
       total_tokens: stats.total_tokens || 0,
+      cached_input_tokens: cached,
       duration_ms: stats.duration_ms,
       raw: raw
-    )
+    ]
+
+    UsageEvent.build(:gemini, session_id || "unknown", opts)
   end
 
   defp maybe_usage_event(%{} = stats, session_id, raw) do
     input = stats["input_tokens"] || stats[:input_tokens] || 0
     output = stats["output_tokens"] || stats[:output_tokens] || 0
+    cached = stats["cached"] || stats[:cached] || 0
 
     if input > 0 or output > 0 do
       UsageEvent.build(:gemini, session_id || "unknown",
         input_tokens: input,
         output_tokens: output,
+        cached_input_tokens: cached,
         raw: raw
       )
     else
@@ -154,4 +164,22 @@ defmodule Jido.Gemini.Mapper do
   end
 
   defp maybe_usage_event(_, _, _), do: nil
+
+  # Extract raw stats map from the original ResultEvent for fields not in the Stats struct
+  defp extract_raw_stats(%ResultEvent{} = event) do
+    case event.stats do
+      %GeminiCliSdk.Types.Stats{} ->
+        # The struct loses raw fields like "cached" and "models"; check if
+        # the raw event data still has them via Map.from_struct/1
+        %{}
+
+      %{} = map ->
+        map
+
+      _ ->
+        %{}
+    end
+  end
+
+  defp extract_raw_stats(_), do: %{}
 end

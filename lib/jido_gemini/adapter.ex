@@ -274,12 +274,12 @@ defmodule Jido.Gemini.Adapter do
         []
 
       "plan" ->
-        [Event.new!(%{type: :gemini_plan, provider: :gemini, session_id: session_id,
-          timestamp: ts, payload: update, raw: update})]
+        [Event.new!(%{type: :provider_event, provider: :gemini, session_id: session_id,
+          timestamp: ts, payload: Map.put(update, "event_type", "gemini_plan"), raw: update})]
 
       _ ->
-        [Event.new!(%{type: :gemini_event, provider: :gemini, session_id: session_id,
-          timestamp: ts, payload: Map.put(update, "sessionUpdate", update_type), raw: update})]
+        [Event.new!(%{type: :provider_event, provider: :gemini, session_id: session_id,
+          timestamp: ts, payload: Map.put(update, "event_type", update_type || "unknown"), raw: update})]
     end
   end
 

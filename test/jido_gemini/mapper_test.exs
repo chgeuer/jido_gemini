@@ -53,11 +53,11 @@ defmodule Jido.Gemini.MapperTest do
     tool_result = %ToolResultEvent{tool_id: "tool_1", output: "ok", status: "success"}
 
     assert {:ok, [mapped_use]} = Mapper.map_event(tool_use)
-    assert mapped_use.type == :tool_call
+    assert mapped_use.type == :tool_use_start
     assert mapped_use.payload["call_id"] == "tool_1"
 
     assert {:ok, [mapped_result]} = Mapper.map_event(tool_result)
-    assert mapped_result.type == :tool_result
+    assert mapped_result.type == :tool_use_end
     assert mapped_result.payload["is_error"] == false
   end
 

@@ -44,7 +44,7 @@ defmodule Jido.Gemini.Mapper do
       "call_id" => event.tool_id
     }
 
-    {:ok, [build_event(:tool_call, session_id, payload, event)]}
+    {:ok, [build_event(:tool_use_start, session_id, payload, event)]}
   end
 
   def map_event(%ToolResultEvent{} = event, session_id) do
@@ -55,7 +55,7 @@ defmodule Jido.Gemini.Mapper do
       "is_error" => event.status != "success"
     }
 
-    {:ok, [build_event(:tool_result, session_id, payload, event)]}
+    {:ok, [build_event(:tool_use_end, session_id, payload, event)]}
   end
 
   def map_event(%ResultEvent{} = event, session_id) do

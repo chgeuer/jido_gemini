@@ -67,7 +67,7 @@ defmodule Jido.Gemini.Mapper.FidelityTest do
       }
 
       assert {:ok, [mapped]} = Mapper.map_event(event, "sess-1")
-      assert mapped.type == :tool_call
+      assert mapped.type == :tool_use_start
       assert mapped.payload["name"] == "read_file"
       assert mapped.payload["call_id"] == "read_file_123_0"
       assert mapped.payload["input"] == %{"file_path" => "/src/main.ex"}
@@ -82,7 +82,7 @@ defmodule Jido.Gemini.Mapper.FidelityTest do
       }
 
       assert {:ok, [mapped]} = Mapper.map_event(event, "sess-1")
-      assert mapped.type == :tool_result
+      assert mapped.type == :tool_use_end
       assert mapped.payload["call_id"] == "read_file_123_0"
       assert mapped.payload["output"] == "file contents here"
       assert mapped.payload["is_error"] == false

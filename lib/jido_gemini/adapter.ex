@@ -5,6 +5,8 @@ defmodule Jido.Gemini.Adapter do
 
   @behaviour Jido.Harness.Adapter
 
+  require Logger
+
   alias GeminiCliSdk.Options
   alias Jido.Harness.{Capabilities, Event, RunRequest, RuntimeContract}
   alias Jido.Gemini.Mapper
@@ -48,34 +50,237 @@ defmodule Jido.Gemini.Adapter do
   @impl true
   @spec run(RunRequest.t(), keyword()) :: {:ok, Enumerable.t()} | {:error, term()}
   def run(%RunRequest{} = request, opts \\ []) when is_list(opts) do
-    with {:ok, options} <- build_options(request, opts) do
-      stream =
-        sdk_module()
-        |> apply(:execute, [request.prompt, options])
-        |> Stream.transform(nil, fn event, session_id ->
-          current_session_id =
-            case event do
-              %{session_id: sid} when is_binary(sid) and sid != "" -> sid
-              _ -> session_id
-            end
+    mode = Keyword.get(opts, :mode, :acp)
 
-          case mapper_module().map_event(event, current_session_id) do
-            {:ok, events} when is_list(events) ->
-              {events, current_session_id}
-
-            {:error, reason} ->
-              {[mapper_error_event(reason)], current_session_id}
-          end
-        end)
-
-      {:ok, stream}
-    else
-      {:error, _} = error ->
-        error
+    case mode do
+      :acp -> run_acp(request, opts)
+      :one_shot -> run_one_shot(request, opts)
     end
   rescue
     e in [ArgumentError] ->
       {:error, {:gemini_invalid_request, Exception.message(e)}}
+  end
+
+  defp run_one_shot(%RunRequest{} = request, opts) do
+    with {:ok, options} <- build_options(request, opts) do
+      stream =
+        sdk_module()
+        |> apply(:execute, [request.prompt, options])
+        |> Stream.transform(nil, &map_event_transform/2)
+
+      {:ok, stream}
+    end
+  end
+
+  defp run_acp(%RunRequest{} = request, opts) do
+    alias Jido.Gemini.ACP.Connection
+
+    transport = Keyword.get(opts, :transport)
+    session_id = "gemini-" <> Base.encode16(:crypto.strong_rand_bytes(4), case: :lower)
+    cwd = request.cwd || File.cwd!()
+    prompt = request.prompt || ""
+    timeout_ms = request.timeout_ms || to_timeout(minute: 10)
+
+    conn_opts =
+      case transport do
+        {_mod, transport_opts} ->
+          socket = Keyword.fetch!(transport_opts, :socket)
+          [io: socket, permission_handler: :auto_approve]
+
+        nil ->
+          [cwd: cwd, permission_handler: :auto_approve]
+      end
+
+    stream =
+      Stream.resource(
+        fn ->
+          {:ok, conn} = Connection.start_link(conn_opts)
+          Process.monitor(conn)
+
+          # Initialize may take time — Gemini logs noise to stdout before responding
+          case Connection.initialize(conn, to_timeout(minute: 1)) do
+            {:ok, _} -> :ok
+            {:error, err} -> Logger.warning("[gemini-acp] Initialize warning: #{inspect(err)}")
+          end
+
+          case Connection.new_session(conn, %{cwd: cwd}) do
+            {:ok, sid} ->
+              :ok = Connection.subscribe(conn, sid)
+
+              # Non-blocking prompt — result arrives as {:acp_event, sid, {:prompt_result, ...}}
+              Connection.send_prompt(conn, sid, prompt)
+
+              started = Event.new!(%{
+                type: :session_started,
+                provider: :gemini,
+                session_id: session_id,
+                timestamp: DateTime.utc_now() |> DateTime.to_iso8601(),
+                payload: %{"session_id" => session_id, "acp_session_id" => sid},
+                raw: nil
+              })
+
+              %{conn: conn, session_id: session_id, acp_session_id: sid,
+                pending: [started], done: false}
+
+            {:error, err} ->
+              Logger.error("[gemini-acp] new_session failed: #{inspect(err)}")
+              Connection.stop(conn)
+
+              error_event = Event.new!(%{
+                type: :session_failed,
+                provider: :gemini,
+                session_id: session_id,
+                timestamp: DateTime.utc_now() |> DateTime.to_iso8601(),
+                payload: %{"error" => inspect(err)},
+                raw: err
+              })
+
+              %{conn: nil, session_id: session_id, acp_session_id: nil,
+                pending: [error_event], done: true}
+          end
+        end,
+        fn
+          %{done: true} = state ->
+            {:halt, state}
+
+          %{pending: [e | rest]} = state ->
+            {[e], %{state | pending: rest}}
+
+          state ->
+            receive do
+              {:acp_event, _sid, {:session_update, update}} ->
+                events = map_session_update(update, state.session_id)
+                {events, state}
+
+              {:acp_event, _sid, {:permission_request, _params}} ->
+                {[], state}
+
+              {:acp_event, _, {:acp_exit, _code}} ->
+                {:halt, %{state | done: true}}
+
+              {:acp_event, _, {:prompt_result, {:ok, result}}} ->
+                usage = get_in(result, ["_meta", "quota", "token_count"]) || %{}
+                completed = Event.new!(%{
+                  type: :session_completed,
+                  provider: :gemini,
+                  session_id: state.session_id,
+                  timestamp: DateTime.utc_now() |> DateTime.to_iso8601(),
+                  payload: %{
+                    "stopReason" => result["stopReason"],
+                    "inputTokens" => usage["input_tokens"],
+                    "outputTokens" => usage["output_tokens"]
+                  },
+                  raw: result
+                })
+                {[completed], %{state | done: true}}
+
+              {:acp_event, _, {:prompt_result, {:error, err}}} ->
+                error_event = Event.new!(%{
+                  type: :session_failed,
+                  provider: :gemini,
+                  session_id: state.session_id,
+                  timestamp: DateTime.utc_now() |> DateTime.to_iso8601(),
+                  payload: %{"error" => inspect(err)},
+                  raw: err
+                })
+                {[error_event], %{state | done: true}}
+
+              {:DOWN, _, :process, pid, _} when pid == state.conn ->
+                {:halt, %{state | done: true}}
+            after
+              timeout_ms ->
+                {:halt, %{state | done: true}}
+            end
+        end,
+        fn state ->
+          if state[:conn] && Process.alive?(state.conn) do
+            Connection.stop(state.conn)
+          end
+        end
+      )
+
+    {:ok, stream}
+  end
+
+  defp map_event_transform(event, session_id) do
+    current_session_id =
+      case event do
+        %{session_id: sid} when is_binary(sid) and sid != "" -> sid
+        _ -> session_id
+      end
+
+    case mapper_module().map_event(event, current_session_id) do
+      {:ok, events} when is_list(events) ->
+        {events, current_session_id}
+
+      {:error, reason} ->
+        {[mapper_error_event(reason)], current_session_id}
+    end
+  end
+
+  # Map ACP sessionUpdate notifications to Harness Events
+  defp map_session_update(update, session_id) do
+    ts = DateTime.utc_now() |> DateTime.to_iso8601()
+    update_type = update["sessionUpdate"]
+
+    case update_type do
+      "agent_message_chunk" ->
+        content = update["content"]
+        text = if is_map(content) and content["type"] == "text", do: content["text"], else: ""
+
+        if text != "" do
+          [Event.new!(%{type: :output_text_delta, provider: :gemini, session_id: session_id,
+            timestamp: ts, payload: %{"text" => text, "chunkContent" => text}, raw: update})]
+        else
+          []
+        end
+
+      "agent_thought_chunk" ->
+        content = update["content"]
+        text = if is_map(content), do: content["text"], else: ""
+
+        if text != "" do
+          [Event.new!(%{type: :thinking_delta, provider: :gemini, session_id: session_id,
+            timestamp: ts, payload: %{"reasoningText" => text}, raw: update})]
+        else
+          []
+        end
+
+      "tool_call" ->
+        [Event.new!(%{type: :tool_use_start, provider: :gemini, session_id: session_id,
+          timestamp: ts,
+          payload: %{
+            "toolName" => update["title"] || update["toolCallId"],
+            "toolCallId" => update["toolCallId"],
+            "status" => update["status"]
+          }, raw: update})]
+
+      "tool_call_update" ->
+        status = update["status"]
+        if status in ["completed", "error"] do
+          [Event.new!(%{type: :tool_use_end, provider: :gemini, session_id: session_id,
+            timestamp: ts,
+            payload: %{
+              "toolCallId" => update["toolCallId"],
+              "status" => status,
+              "result" => update["content"]
+            }, raw: update})]
+        else
+          []
+        end
+
+      "user_message_chunk" ->
+        # Echo of user input — skip
+        []
+
+      "plan" ->
+        [Event.new!(%{type: :gemini_plan, provider: :gemini, session_id: session_id,
+          timestamp: ts, payload: update, raw: update})]
+
+      _ ->
+        [Event.new!(%{type: :gemini_event, provider: :gemini, session_id: session_id,
+          timestamp: ts, payload: Map.put(update, "sessionUpdate", update_type), raw: update})]
+    end
   end
 
   @impl true

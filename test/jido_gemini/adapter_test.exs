@@ -5,7 +5,8 @@ defmodule Jido.Gemini.AdapterTest do
     adapter: Jido.Gemini.Adapter,
     provider: :gemini,
     check_run: true,
-    run_request: %{prompt: "contract gemini run", cwd: "/repo", metadata: %{}}
+    run_request: %{prompt: "contract gemini run", cwd: "/repo", metadata: %{}},
+    run_opts: [mode: :one_shot]
 
   alias GeminiCliSdk.Types.{InitEvent, MessageEvent, ResultEvent}
   alias Jido.Harness.RunRequest
@@ -91,7 +92,7 @@ defmodule Jido.Gemini.AdapterTest do
 
   test "run/2 maps sdk events to harness events" do
     request = RunRequest.new!(%{prompt: "hello", cwd: "/tmp", metadata: %{}})
-    assert {:ok, stream} = Adapter.run(request, [])
+    assert {:ok, stream} = Adapter.run(request, mode: :one_shot)
     events = Enum.to_list(stream)
 
     assert_receive {:gemini_execute, "hello"}
@@ -107,7 +108,7 @@ defmodule Jido.Gemini.AdapterTest do
     end)
 
     request = RunRequest.new!(%{prompt: "hello", cwd: "/tmp", metadata: %{}})
-    assert {:ok, stream} = Adapter.run(request, [])
+    assert {:ok, stream} = Adapter.run(request, mode: :one_shot)
     events = Enum.to_list(stream)
 
     assert Enum.all?(events, &(&1.type == :session_failed))

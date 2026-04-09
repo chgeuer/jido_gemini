@@ -73,7 +73,8 @@ defmodule Jido.Gemini.Adapter do
   end
 
   defp run_acp(%RunRequest{} = request, opts) do
-    alias Jido.Gemini.ACP.Connection
+    alias Jido.Harness.Connection
+    alias Jido.Gemini.ACP.ConnectionProtocol
 
     transport = Keyword.get(opts, :transport)
     session_id = "gemini-" <> Base.encode16(:crypto.strong_rand_bytes(4), case: :lower)
@@ -85,10 +86,10 @@ defmodule Jido.Gemini.Adapter do
       case transport do
         {_mod, transport_opts} ->
           socket = Keyword.fetch!(transport_opts, :socket)
-          [io: socket, permission_handler: :auto_approve]
+          [protocol: ConnectionProtocol, io: socket, permission_handler: :auto_approve]
 
         nil ->
-          [cwd: cwd, permission_handler: :auto_approve]
+          [protocol: ConnectionProtocol, cwd: cwd, permission_handler: :auto_approve]
       end
 
     stream =
@@ -97,18 +98,31 @@ defmodule Jido.Gemini.Adapter do
           {:ok, conn} = Connection.start_link(conn_opts)
           Process.monitor(conn)
 
-          # Initialize may take time — Gemini logs noise to stdout before responding
-          case Connection.initialize(conn, to_timeout(minute: 1)) do
+          # Explicit initialize — protocol returns nil for auto-init so we control timing
+          case Connection.call_rpc(conn, "initialize", ConnectionProtocol.init_params(), :initialize, to_timeout(minute: 1)) do
             {:ok, _} -> :ok
             {:error, err} -> Logger.warning("[gemini-acp] Initialize warning: #{inspect(err)}")
           end
 
-          case Connection.new_session(conn, %{cwd: cwd}) do
+          case Connection.call_rpc(conn, "session/new", %{"cwd" => cwd, "mcpServers" => []}, :new_session, to_timeout(minute: 1)) do
             {:ok, sid} ->
               :ok = Connection.subscribe(conn, sid)
 
-              # Non-blocking prompt — result arrives as {:acp_event, sid, {:prompt_result, ...}}
-              Connection.send_prompt(conn, sid, prompt)
+              # Async prompt — result arrives as {:connection_event, sid, {:prompt_result, ...}}
+              parent = self()
+
+              Task.start(fn ->
+                case Connection.call_rpc(conn, "session/prompt", %{
+                       "sessionId" => sid,
+                       "prompt" => [%{"type" => "text", "text" => prompt}]
+                     }, {:prompt, sid}, timeout_ms) do
+                  {:error, error} ->
+                    send(parent, {:connection_event, sid, {:prompt_result, {:error, error}}})
+
+                  _ ->
+                    :ok
+                end
+              end)
 
               started = Event.new!(%{
                 type: :session_started,
@@ -148,17 +162,14 @@ defmodule Jido.Gemini.Adapter do
 
           state ->
             receive do
-              {:acp_event, _sid, {:session_update, update}} ->
+              {:connection_event, _sid, {:session_update, update}} ->
                 events = map_session_update(update, state.session_id)
                 {events, state}
 
-              {:acp_event, _sid, {:permission_request, _params}} ->
-                {[], state}
-
-              {:acp_event, _, {:acp_exit, _code}} ->
+              {:connection_event, _sid, {:connection_exit, _code}} ->
                 {:halt, %{state | done: true}}
 
-              {:acp_event, _, {:prompt_result, {:ok, result}}} ->
+              {:connection_event, _sid, {:prompt_result, {:ok, result}}} ->
                 usage = get_in(result, ["_meta", "quota", "token_count"]) || %{}
                 completed = Event.new!(%{
                   type: :session_completed,
@@ -174,7 +185,7 @@ defmodule Jido.Gemini.Adapter do
                 })
                 {[completed], %{state | done: true}}
 
-              {:acp_event, _, {:prompt_result, {:error, err}}} ->
+              {:connection_event, _sid, {:prompt_result, {:error, err}}} ->
                 error_event = Event.new!(%{
                   type: :session_failed,
                   provider: :gemini,

@@ -44,7 +44,16 @@ defmodule Jido.Gemini.AdapterTest do
       [
         %InitEvent{session_id: "gem-1", model: "gemini-2.5"},
         %MessageEvent{role: "assistant", content: "hello", delta: true},
-        %ResultEvent{status: "success"}
+        %ResultEvent{
+          status: "success",
+          stats: %GeminiCliSdk.Types.Stats{
+            input_tokens: 100,
+            output_tokens: 50,
+            total_tokens: 150,
+            duration_ms: 500,
+            tool_calls: 0
+          }
+        }
       ]
     end)
 
@@ -86,7 +95,7 @@ defmodule Jido.Gemini.AdapterTest do
     events = Enum.to_list(stream)
 
     assert_receive {:gemini_execute, "hello"}
-    assert Enum.map(events, & &1.type) == [:session_started, :output_text_delta, :session_completed]
+    assert Enum.map(events, & &1.type) == [:session_started, :output_text_delta, :usage, :session_completed]
     assert Enum.all?(events, &(&1.provider == :gemini))
     # session_id from InitEvent is threaded to all subsequent events
     assert Enum.all?(events, &(&1.session_id == "gem-1"))
